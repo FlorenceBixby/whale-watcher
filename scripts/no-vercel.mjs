@@ -264,6 +264,7 @@ function checkWorkflow(text, report) {
     const from = match.index + match[0].length, inBraces = match[1] === undefined, indent = match[1]?.length ?? 0;
     const line = text.slice(text.lastIndexOf("\n", match.index - 1) + 1, match.index + 1);
     if (inBraces && !/^[ \t]*(-[ \t]+|[\w-]+:[ \t]*)*(\[[ \t]*)?\{[^#]*$/.test(line)) continue; // words in a comment or a name
+    if (/^[ \t]*(#.*)?\n\s*(-[ \t]|#|["']?[\w-]+["']?[ \t]*:(\s|$))/.test(text.slice(from, from + 2000))) continue; // a job or a setting called "run"; its steps come next
     const { script, end } = yamlText(text, from, indent, inBraces);
     key.lastIndex = Math.max(end, from);
     if (!inBraces && /^[ \t]*shell[ \t]*:[ \t]*["']?(python|node|ruby|perl)/m.test(sameStep(text, match.index, end, indent))) continue;
@@ -353,11 +354,6 @@ function programIn(words, found) {
   }
   let word = words[i] ?? "";
   if (/^(dotenvx|doppler|op|infisical)$/.test(word)) return words.includes("--", i) ? programIn(words.slice(words.indexOf("--", i) + 1), found) : "";
-  if (/^(bash|sh|zsh|su)$/.test(word)) { // only bash -c "..." holds a command; bash x.sh next doesn't
-    const at = words.findIndex((w, n) => n > i && /^-\w*c$/.test(w));
-    if (at > 0) for (const name of commandsIn(words[at + 1] ?? "")) found.add(name);
-    return "";
-  }
   if (Object.hasOwn(TAKES_COMMANDS, word)) {
     for (let at = i + 1; at < words.length; at++) {
       if (TAKES_COMMANDS[word].test(words[at])) at++;
@@ -370,6 +366,11 @@ function programIn(words, found) {
     const name = at && (at[1] ? COMMANDS[at[1]] : at[2]);
     return name && banned(name) ? name : "";
   };
+  if (/^(bash|sh|zsh|su)$/.test(word)) { // only bash -c "..." holds a command; bash x.sh next doesn't
+    const at = words.findIndex((w, n) => n > i && /^-\w*c$/.test(w));
+    if (at > 0) for (const name of commandsIn(words[at + 1] ?? "")) found.add(name);
+    return inModules(words[i + 1]);
+  }
   if (/^(node|tsx|ts-node|deno)$/.test(word)) return inModules(words.slice(i + 1).find((w, n, rest) => !w.startsWith("-") && w !== "run" && !/^(-r|--require|--import|--loader|-C)$/.test(rest[n - 1] ?? "")));
   if (/^(npm|pnpm|yarn|bun)$/.test(word)) {
     const manager = word, takesValue = manager === "npm" ? /^(--prefix|--workspace|--tag|--registry|--cache|--userconfig|-w|-C)$/ : VALUE_OPTIONS;
@@ -411,6 +412,8 @@ function shellCommands(script) {
   let word = null, open = 0, piped = 0; // piped: how many commands back the current line of a | b | c starts
   const endWord = () => { if (word !== null) commands.at(-1).push(word); word = null; };
   const closing = from => { let at = from; for (let depth = 1; at < s.length && (depth += s[at] === "(" ? 1 : s[at] === ")" ? -1 : 0); at++); return at; };
+  /** Where $((...)) or ((...)) ends when a sum starts at `from`, its first bracket. 0 if it holds commands. */
+  const sumEnd = from => { const end = closing(from + 1); return s[from + 1] === "(" && closing(from + 2) === end - 1 ? end : 0; };
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
     if (c === "\\") word = (word ?? "") + (s[++i] ?? "");
@@ -422,6 +425,7 @@ function shellCommands(script) {
       word ??= "";
       for (i++; i < s.length && s[i] !== '"'; i++) {
         if (s[i] === "\\") word += s[++i] ?? "";
+        else if (s[i] === "$" && s[i + 1] === "(" && sumEnd(i + 1)) i = sumEnd(i + 1);
         else if (s[i] === "`" || (s[i] === "$" && s[i + 1] === "(")) { // a command inside the quotes
           const start = s[i] === "`" ? i + 1 : i + 2, tick = s.indexOf("`", start);
           const end = s[i] === "`" ? (tick < 0 ? s.length : tick) : closing(start);
@@ -431,7 +435,7 @@ function shellCommands(script) {
       }
     } else if (c === "#" && word === null) { while (i + 1 < s.length && s[i + 1] !== "\n") i++; }
     else if (c === "[" && s[i + 1] === "[" && word === null && s.includes("]]", i)) { word = "[["; i = s.indexOf("]]", i) + 1; } // a test, not commands
-    else if (c === "(" && s[i + 1] === "(" && (word === null || word.endsWith("$"))) i = closing(i + 1); // arithmetic
+    else if (c === "(" && (word === null || word.endsWith("$")) && sumEnd(i)) i = sumEnd(i);
     else if (c === "(" && word?.endsWith("=")) i = closing(i + 1); // a list: names=(a b)
     else if (c === ")" && !open) { // the end of a pattern in "case": next|vercel)
       word = null;
@@ -444,7 +448,14 @@ function shellCommands(script) {
       endWord();
       piped = c === "|" ? piped + 1 : 0;
       commands.push([]);
-    } else if (/[\s<>]/.test(c)) endWord();
+    } else if (/[<>]/.test(c)) { // 2>&1, >log, < file: not part of the command
+      if (/^\d+$/.test(word ?? "")) word = null;
+      endWord();
+      const target = /[<>&|]*[ \t]*(?:(?!\()[^\s;&|()<>`"']+)?/y;
+      target.lastIndex = i;
+      target.test(s);
+      i = target.lastIndex - 1;
+    } else if (/\s/.test(c)) endWord();
     else word = (word ?? "") + c;
   }
   endWord();

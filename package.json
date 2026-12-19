@@ -8,11 +8,6 @@
     "dev": "wrangler dev --port 8788",
     "deploy": "npm run check && npm test && wrangler deploy"
   },
-  "dependencies": {
-    "agents": "^0.33.0",
-    "swr": "^2.0.0"
-  },
-  "devDependencies": {
-    "wrangler": "^4.172.1"
-  }
+  "dependencies": { "agents": "^0.33.0" },
+  "devDependencies": { "wrangler": "^4.172.1" }
 }
